@@ -7,7 +7,7 @@ history tools.
 ## Requirements and Quickstart
 
 - Node.js `>=22.19.0` with `@earendil-works/pi-coding-agent` and
-  `@earendil-works/pi-ai` `>=1.5.0 <2.0.0` (tested on Pi `1.5.0`).
+  `@earendil-works/pi-ai` `>=1.5.0 <2.0.0` (tested on Pi `1.6.1`).
 - Keep Pi native automatic compaction enabled for automatic window transitions,
   with this package as the session's single compaction content extension.
 
@@ -87,7 +87,7 @@ Example arguments for the agent's `checkpoint` tool:
 npm run test:docker
 ```
 
-Requires Docker and network access. The script typechecks and tests Pi `1.5.0`
+Requires Docker and network access. The script typechecks and tests Pi `1.6.1`
 in temporary containers with source mounted read-only.
 
 See [`docs/reference.md`](docs/reference.md) and [`src/ledger-context.ts`](src/ledger-context.ts).

@@ -217,6 +217,7 @@ type MessageLike = {
 	cancelled?: boolean;
 	truncated?: boolean;
 	fullOutputPath?: string;
+	fullOutputError?: string;
 	excludeFromContext?: boolean;
 	timestamp?: number;
 };
@@ -1094,6 +1095,7 @@ function bashExecutionText(message: MessageLike): string {
 		cancelled: Boolean(message.cancelled),
 		truncated: Boolean(message.truncated),
 		...(typeof message.fullOutputPath === "string" ? { fullOutputPath: message.fullOutputPath } : {}),
+		...(typeof message.fullOutputError === "string" ? { fullOutputError: message.fullOutputError } : {}),
 		timestamp: typeof message.timestamp === "number" ? message.timestamp : 0,
 		excludeFromContext: false,
 	} as ContextMessage]);

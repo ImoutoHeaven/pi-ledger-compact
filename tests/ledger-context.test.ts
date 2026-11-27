@@ -7458,7 +7458,8 @@ test("history, sourceQuotes, and compaction deltas preserve visible bashExecutio
 		output: "Deployment succeeded: v2.4.1",
 		exitCode: 2,
 		cancelled: false,
-		truncated: false,
+		truncated: true,
+		fullOutputError: "ENOSPC: no space left on device",
 		timestamp: Date.now(),
 	});
 	const readVisible = await inspectHistory(fixture, "history_read", { entryId: visibleBash });
@@ -7466,8 +7467,9 @@ test("history, sourceQuotes, and compaction deltas preserve visible bashExecutio
 	assert.match(visibleText, /deploy staging --verify/);
 	assert.match(visibleText, /Deployment succeeded: v2\.4\.1/);
 	assert.match(visibleText, /Command exited with code 2/);
+	assert.match(visibleText, /Could not save the full output: ENOSPC: no space left on device/);
 
-	for (const query of ["Deployment succeeded: v2.4.1", "Command exited with code 2"]) {
+	for (const query of ["Deployment succeeded: v2.4.1", "Command exited with code 2", "Could not save the full output: ENOSPC: no space left on device"]) {
 		const searched = await inspectHistory(fixture, "history_search", { query });
 		const hit = (searched.details as { items: Array<{ entryId: string; match: { offset?: number } }> }).items[0];
 		assert.equal(hit.entryId, visibleBash);
@@ -7477,13 +7479,15 @@ test("history, sourceQuotes, and compaction deltas preserve visible bashExecutio
 	}
 
 	faux.setResponses([
-		fauxAssistantMessage(fauxToolCall("checkpoint", { ledger: "Check shell quote.", sourceQuotes: ["Deployment succeeded: v2.4.1"] })),
+		fauxAssistantMessage(fauxToolCall("checkpoint", { ledger: "Check shell quote.", sourceQuotes: ["Deployment succeeded: v2.4.1", "Could not save the full output: ENOSPC: no space left on device"] })),
 		fauxAssistantMessage("saved"),
 	]);
 	await session.prompt("Save shell quote.");
 	const firstCp = checkpointEntries(manager.getBranch()).at(-1)!.data as any;
 	assert.equal(firstCp.sourceReferences[0].matchCount, 1);
 	assert.equal(firstCp.sourceReferences[0].matches[0].entryId, visibleBash);
+	assert.equal(firstCp.sourceReferences[1].matchCount, 1);
+	assert.equal(firstCp.sourceReferences[1].matches[0].entryId, visibleBash);
 
 	const postCpVisibleBash = manager.appendMessage({
 		role: "bashExecution",
@@ -7491,7 +7495,8 @@ test("history, sourceQuotes, and compaction deltas preserve visible bashExecutio
 		output: "Smoke failed on port 8080",
 		exitCode: 1,
 		cancelled: false,
-		truncated: false,
+		truncated: true,
+		fullOutputError: "EACCES: permission denied",
 		timestamp: Date.now(),
 	});
 	const hiddenBash = manager.appendMessage({
@@ -7512,6 +7517,7 @@ test("history, sourceQuotes, and compaction deltas preserve visible bashExecutio
 	assert.match(deltaPrompt, /smoke check/);
 	assert.match(deltaPrompt, /Smoke failed on port 8080/);
 	assert.match(deltaPrompt, /Command exited with code 1/);
+	assert.match(deltaPrompt, /Could not save the full output: EACCES: permission denied/);
 	assert.doesNotMatch(deltaPrompt, /cat \.env\.secret/);
 	assert.doesNotMatch(deltaPrompt, /SECRET_TOKEN_SHOULD_NOT_LEAK/);
 	const delta = generatedDelta(latestCompaction(manager.getBranch()));
