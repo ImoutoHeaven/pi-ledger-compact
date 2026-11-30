@@ -1,10 +1,12 @@
 #!/usr/bin/env node
-import { readdirSync, readFileSync } from "node:fs";
-import { dirname, join, normalize, relative, resolve } from "node:path";
+import { readdirSync } from "node:fs";
+import { createRequire } from "node:module";
+import { dirname, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
-const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
-const srcDir = join(root, "src");
+const require = createRequire(import.meta.url);
+const ts = require("typescript");
+const toolModules = dirname(dirname(require.resolve("typescript/package.json")));
 const MAX_LOC = 600;
 
 const LAYERS = {
@@ -65,133 +67,276 @@ const EXPECTED_TYPE_EXPORTS = [
 	"LedgerCompactionDetails",
 ];
 
-const errors = [];
 
-function walkTs(dir) {
-	const out = [];
-	for (const entry of readdirSync(dir, { withFileTypes: true })) {
-		const full = join(dir, entry.name);
-		if (entry.isDirectory()) out.push(...walkTs(full));
-		else if (entry.isFile() && entry.name.endsWith(".ts")) out.push(full);
+function walkSources(dir) {
+	return readdirSync(dir, { withFileTypes: true }).flatMap((entry) => {
+		const path = join(dir, entry.name);
+		return entry.isDirectory() ? walkSources(path) : /\.[cm]?[jt]sx?$/.test(entry.name) ? [path] : [];
+	}).sort();
+}
+
+function explicitTypeImport(node) {
+	const clause = node.importClause;
+	return Boolean(clause && (clause.isTypeOnly || (!clause.name && clause.namedBindings &&
+		ts.isNamedImports(clause.namedBindings) && clause.namedBindings.elements.length > 0 && clause.namedBindings.elements.every((item) => item.isTypeOnly))));
+}
+
+function importBindings(source) {
+	const bindings = [];
+	for (const node of source.statements) {
+		if (ts.isImportDeclaration(node)) {
+			const clause = node.importClause;
+			if (!clause) continue;
+			if (clause.name) bindings.push({ name: clause.name, typeOnly: clause.isTypeOnly });
+			const named = clause.namedBindings;
+			if (named && ts.isNamespaceImport(named)) bindings.push({ name: named.name, typeOnly: clause.isTypeOnly });
+			else if (named) for (const item of named.elements) bindings.push({ name: item.name, typeOnly: clause.isTypeOnly || item.isTypeOnly });
+		} else if (ts.isImportEqualsDeclaration(node)) {
+			bindings.push({ name: node.name, typeOnly: node.isTypeOnly });
+		}
 	}
-	return out.sort();
+	return bindings;
 }
 
-function stripComments(source) {
-	return source.replace(/\/\*[\s\S]*?\*\//g, "").replace(/\/\/.*$/gm, "");
-}
-
-// 1. Check tsconfig.json has no paths alias
-const tsconfig = JSON.parse(readFileSync(join(root, "tsconfig.json"), "utf8"));
-if (tsconfig.compilerOptions?.paths && Object.keys(tsconfig.compilerOptions.paths).length > 0) {
-	errors.push("tsconfig.json must not define compilerOptions.paths aliases");
-}
-
-// 2. Discover src/**/*.ts and check exact layer map + LOC limit
-const files = walkTs(srcDir).map((abs) => normalize(relative(root, abs)).replaceAll("\\", "/"));
-for (const file of files) {
-	if (!(file in LAYERS)) errors.push(`Unmapped module in src/: ${file}`);
-}
-for (const expected of Object.keys(LAYERS)) {
-	if (!files.includes(expected)) errors.push(`Missing expected module: ${expected}`);
-}
-
-const graph = new Map();
-const importRe = /(?:^|\n)\s*(?:import|export)\s+(?:type\s+)?(?:[\s\S]*?\s+from\s+)?["']([^"']+)["']/g;
-
-for (const file of files) {
-	const abs = join(root, file);
-	const raw = readFileSync(abs, "utf8");
-	const loc = raw.split(/\r?\n/).length - (raw.endsWith("\n") ? 1 : 0);
-	if (loc > MAX_LOC) {
-		errors.push(`${file} has ${loc} LOC (limit: ${MAX_LOC})`);
+function exportNames(source) {
+	const names = new Set();
+	for (const node of source.statements) {
+		if (ts.isExportDeclaration(node)) {
+			if (node.exportClause && ts.isNamedExports(node.exportClause)) {
+				for (const item of node.exportClause.elements) names.add(item.name.text);
+			} else if (node.exportClause) names.add(node.exportClause.name.text);
+		} else if (ts.isExportAssignment(node)) names.add("default");
+		else if (ts.getCombinedModifierFlags(node) & ts.ModifierFlags.Export) {
+			if (ts.getCombinedModifierFlags(node) & ts.ModifierFlags.Default) names.add("default");
+			else if (node.name) names.add(node.name.text);
+			else if (ts.isVariableStatement(node)) {
+				const add = (name) => {
+					if (ts.isIdentifier(name)) names.add(name.text);
+					else for (const item of name.elements) if (ts.isBindingElement(item)) add(item.name);
+				};
+				for (const declaration of node.declarationList.declarations) add(declaration.name);
+			}
+		}
 	}
+	return names;
+}
 
-	const cleaned = stripComments(raw);
-	const deps = new Set();
-	for (const match of cleaned.matchAll(importRe)) {
-		const spec = match[1];
-		if (spec.startsWith("@/") || spec.startsWith("~/") || spec.startsWith("#")) {
-			errors.push(`${file}: disallowed path alias import "${spec}"`);
+export function verify(root) {
+	root = resolve(root);
+	const errors = [];
+	const fileName = (path) => relative(root, path).replaceAll("\\", "/");
+	const fail = (source, node, message) => {
+		const line = source.getLineAndCharacterOfPosition(node.getStart(source)).line + 1;
+		errors.push(fileName(source.fileName) + ":" + line + ": " + message);
+	};
+	const diagnostic = (item) => {
+		const location = item.file && item.start !== undefined
+			? fileName(item.file.fileName) + ":" + (item.file.getLineAndCharacterOfPosition(item.start).line + 1) + ": " : "";
+		errors.push(location + ts.flattenDiagnosticMessageText(item.messageText, "\n"));
+	};
+	const configPath = join(root, "tsconfig.json");
+	const config = ts.readConfigFile(configPath, ts.sys.readFile);
+	if (config.error) {
+		diagnostic(config.error);
+		return { errors, modules: 0, edges: 0 };
+	}
+	const parsed = ts.parseJsonConfigFileContent(config.config, ts.sys, root, undefined, configPath);
+	parsed.errors.forEach(diagnostic);
+	if (parsed.options.paths && Object.keys(parsed.options.paths).length) errors.push("tsconfig.json must not define compilerOptions.paths aliases (including inherited aliases)");
+	const files = walkSources(join(root, "src"));
+	for (const path of files) if (!Object.hasOwn(LAYERS, fileName(path))) errors.push("Unmapped module in src/: " + fileName(path));
+	for (const expected of Object.keys(LAYERS)) if (!files.includes(join(root, expected))) errors.push("Missing expected module: " + expected);
+
+	const options = {
+		...parsed.options, noEmit: false, noEmitOnError: false, declaration: false, emitDeclarationOnly: false,
+		incremental: false, composite: false, sourceMap: false, inlineSourceMap: false,
+		module: ts.ModuleKind.ESNext, moduleResolution: ts.ModuleResolutionKind.Bundler,
+		verbatimModuleSyntax: false, rewriteRelativeImportExtensions: true,
+		typeRoots: parsed.options.typeRoots ?? [join(root, "node_modules/@types"), join(toolModules, "@types")],
+	};
+	const host = ts.createCompilerHost(options);
+	const resolveModule = (name, containingFile) => {
+		const local = ts.resolveModuleName(name, containingFile, options, host).resolvedModule;
+		return local ?? (!name.startsWith(".") && !name.startsWith("/")
+			? ts.resolveModuleName(name, join(dirname(toolModules), "__dag__.ts"), options, host).resolvedModule : undefined);
+	};
+	host.resolveModuleNames = (names, containingFile) => names.map((name) => resolveModule(name, containingFile));
+	const program = ts.createProgram(files, options, host);
+	const checker = program.getTypeChecker();
+	program.getOptionsDiagnostics().forEach(diagnostic);
+	const sources = files.map((path) => program.getSourceFile(path)).filter(Boolean);
+	const graph = new Map();
+	const emitted = new Map();
+	const targetSymbol = (symbol) => symbol && (symbol.flags & ts.SymbolFlags.Alias) ? checker.getAliasedSymbol(symbol) : symbol;
+
+	for (const source of sources) {
+		program.getSyntacticDiagnostics(source).forEach(diagnostic);
+		program.getSemanticDiagnostics(source).forEach(diagnostic);
+		const name = fileName(source.fileName);
+		const loc = source.text.split(/\r\n|\r|\n/).length - (/[\r\n]$/.test(source.text) ? 1 : 0);
+		if (loc > MAX_LOC) errors.push(name + " has " + loc + " LOC (limit: " + MAX_LOC + ")");
+		const deps = new Set();
+		const addModule = (node, value) => {
+			if (!value || !ts.isStringLiteralLike(value)) {
+				fail(source, node, "module loading requires a static string literal");
+				return;
+			}
+			const spec = value.text;
+			if (spec.startsWith("@/") || spec.startsWith("~/") || spec.startsWith("#") || spec.startsWith("/")) {
+				fail(source, node, 'disallowed path alias or absolute import "' + spec + '"');
+				return;
+			}
+			if (!spec.startsWith(".")) {
+				const resolved = resolveModule(spec, source.fileName);
+				if (resolved && fileName(resolved.resolvedFileName).startsWith("src/")) fail(source, node, "internal imports must use relative .ts paths");
+				return;
+			}
+			if (!spec.endsWith(".ts")) {
+				fail(source, node, 'relative import "' + spec + '" must end with explicit .ts extension');
+				return;
+			}
+			const target = fileName(resolve(dirname(source.fileName), spec));
+			if (!Object.hasOwn(LAYERS, target)) {
+				fail(source, node, 'relative import "' + spec + '" resolves to unmapped target "' + target + '"');
+				return;
+			}
+			if (target === "src/types.ts") {
+				const typeOnly = ts.isImportTypeNode(node) || (ts.isImportDeclaration(node) && explicitTypeImport(node)) ||
+					(ts.isImportEqualsDeclaration(node) && node.isTypeOnly) ||
+					(ts.isExportDeclaration(node) && (node.isTypeOnly || (node.exportClause && ts.isNamedExports(node.exportClause) &&
+						node.exportClause.elements.length > 0 && node.exportClause.elements.every((item) => item.isTypeOnly))));
+				if (!typeOnly) fail(source, node, 'type-only module "' + spec + '" requires explicit import type / export type');
+			}
+			deps.add(target);
+			if (!(LAYERS[name] > LAYERS[target])) fail(source, node, "Layer violation: " + name + " (L" + LAYERS[name] + ") -> " + target + " (L" + LAYERS[target] + ")");
+		};
+		const isRequire = (expression) => {
+			const symbol = checker.getSymbolAtLocation(expression);
+			const type = checker.getTypeAtLocation(expression).getSymbol();
+			return [...(symbol?.declarations ?? []), ...(type?.declarations ?? [])].some((declaration) => {
+				const path = declaration.getSourceFile().fileName.replaceAll("\\", "/");
+				const name = declaration.name?.getText();
+				return path.includes("/@types/node/") && (name === "require" || name === "Require");
+			});
+		};
+		const visit = (node) => {
+			if (ts.isImportDeclaration(node) || ts.isExportDeclaration(node)) {
+				if (node.moduleSpecifier) addModule(node, node.moduleSpecifier);
+			} else if (ts.isImportTypeNode(node)) {
+				addModule(node, ts.isLiteralTypeNode(node.argument) ? node.argument.literal : undefined);
+			} else if (ts.isImportEqualsDeclaration(node) && ts.isExternalModuleReference(node.moduleReference)) {
+				addModule(node, node.moduleReference.expression);
+			} else if (ts.isCallExpression(node) && (node.expression.kind === ts.SyntaxKind.ImportKeyword || isRequire(node.expression))) {
+				addModule(node, node.arguments[0]);
+			}
+			if (ts.isExportDeclaration(node) && node.exportClause && ts.isNamedExports(node.exportClause)) {
+				for (const item of node.exportClause.elements) {
+					const target = targetSymbol(checker.getSymbolAtLocation(item.name));
+					if (!(node.isTypeOnly || item.isTypeOnly) && target && !(target.flags & ts.SymbolFlags.Value)) fail(source, item, "type-only re-export requires explicit export type");
+				}
+			}
+			ts.forEachChild(node, visit);
+		};
+		visit(source);
+		graph.set(name, deps);
+
+		if (name === "src/types.ts") for (const node of source.statements) {
+			const allowed = ts.isTypeAliasDeclaration(node) || ts.isInterfaceDeclaration(node) || ts.isEmptyStatement(node) ||
+				(ts.isImportDeclaration(node) && explicitTypeImport(node)) ||
+				(ts.isImportEqualsDeclaration(node) && node.isTypeOnly) ||
+				(ts.isExportDeclaration(node) && (node.isTypeOnly || (node.exportClause && ts.isNamedExports(node.exportClause) &&
+					(node.exportClause.elements.length > 0 || !node.moduleSpecifier) && node.exportClause.elements.every((item) => item.isTypeOnly))));
+			if (!allowed) fail(source, node, "src/types.ts may contain only type declarations, imports and exports");
+		}
+
+		let output;
+		const result = program.emit(source, (path, text) => {
+			if (path.endsWith(".js")) output = ts.createSourceFile(path, text, ts.ScriptTarget.Latest, true, ts.ScriptKind.JS);
+		});
+		result.diagnostics.forEach(diagnostic);
+		if (result.emitSkipped || !output) {
+			errors.push(name + ": could not inspect TypeScript's runtime import erasure");
 			continue;
 		}
-		if (!spec.startsWith(".")) continue;
-		if (!spec.endsWith(".ts")) {
-			errors.push(`${file}: relative import "${spec}" must end with explicit .ts extension`);
-			continue;
-		}
-		const target = normalize(relative(root, resolve(dirname(abs), spec))).replaceAll("\\", "/");
-		if (target === "src/types.ts" && !/^\s*(?:import|export)\s+type\b/.test(match[0])) {
-			errors.push(`${file}: type-only module "${spec}" must use explicit "import type" / "export type"`);
-		}
-		if (!(target in LAYERS)) {
-			errors.push(`${file}: relative import "${spec}" resolves to unmapped target "${target}"`);
-			continue;
-		}
-		deps.add(target);
-		const fromLayer = LAYERS[file];
-		const toLayer = LAYERS[target];
-		if (!(fromLayer > toLayer)) {
-			errors.push(`Layer violation: ${file} (L${fromLayer}) -> ${target} (L${toLayer}); requires layer(A) > layer(B)`);
-		}
-	}
-	graph.set(file, [...deps].sort());
-}
-
-// 3. Cycle detection (DFS)
-const state = new Map(); // 0=unvisited, 1=visiting, 2=done
-function dfs(node, stack) {
-	state.set(node, 1);
-	for (const next of graph.get(node) ?? []) {
-		const s = state.get(next) ?? 0;
-		if (s === 1) {
-			const idx = stack.indexOf(next);
-			errors.push(`Cycle detected: ${[...stack.slice(idx), next].join(" -> ")}`);
-		} else if (s === 0) {
-			dfs(next, [...stack, next]);
+		emitted.set(name, output);
+		const retained = new Set(importBindings(output).map((binding) => binding.name.text));
+		const bindings = importBindings(source).filter((binding) => !binding.typeOnly).map((binding) => ({
+			...binding, symbol: checker.getSymbolAtLocation(binding.name),
+		}));
+		const symbols = new Set(bindings.map((binding) => binding.symbol).filter(Boolean));
+		const referenced = new Set();
+		const references = (node) => {
+			if (ts.isImportDeclaration(node) || ts.isImportEqualsDeclaration(node)) return;
+			if (ts.isIdentifier(node)) {
+				const symbol = checker.getSymbolAtLocation(node);
+				if (symbols.has(symbol)) referenced.add(symbol);
+			}
+			if (ts.isExportSpecifier(node) && !node.parent.parent.moduleSpecifier) {
+				const symbol = checker.getExportSpecifierLocalTargetSymbol(node);
+				if (symbols.has(symbol)) referenced.add(symbol);
+			}
+			ts.forEachChild(node, references);
+		};
+		references(source);
+		for (const binding of bindings) {
+			const target = targetSymbol(binding.symbol);
+			if (target && (!(target.flags & ts.SymbolFlags.Value) || (referenced.has(binding.symbol) && !retained.has(binding.name.text)))) {
+				fail(source, binding.name, 'type-only import "' + binding.name.text + '" requires explicit import type');
+			}
 		}
 	}
-	state.set(node, 2);
-}
-for (const file of files) {
-	if ((state.get(file) ?? 0) === 0) dfs(file, [file]);
-}
 
-// 4. Verify public barrel exports of src/ledger-context.ts
-const entrySource = stripComments(readFileSync(join(root, "src/ledger-context.ts"), "utf8"));
-const exportedValues = new Set();
-const exportedTypes = new Set();
-for (const m of entrySource.matchAll(/export\s+(type\s+)?\{([\s\S]*?)\}/g)) {
-	const isTypeBlock = Boolean(m[1]);
-	for (const rawItem of m[2].split(",")) {
-		const item = rawItem.trim();
-		if (!item) continue;
-		const isTypeItem = isTypeBlock || /^type\s+/.test(item);
-		const cleanedItem = item.replace(/^type\s+/, "");
-		const parts = cleanedItem.split(/\s+as\s+/);
-		const exportedName = (parts[1] ?? parts[0]).trim();
-		if (isTypeItem) exportedTypes.add(exportedName);
-		else exportedValues.add(exportedName);
+	const visiting = new Set();
+	const visited = new Set();
+	const walk = (name, stack) => {
+		if (visiting.has(name)) {
+			errors.push("Cycle detected: " + [...stack, name].join(" -> "));
+			return;
+		}
+		if (visited.has(name)) return;
+		visiting.add(name);
+		for (const target of graph.get(name) ?? []) walk(target, [...stack, name]);
+		visiting.delete(name);
+		visited.add(name);
+	};
+	for (const name of graph.keys()) walk(name, []);
+
+	const entry = program.getSourceFile(join(root, "src/ledger-context.ts"));
+	const runtime = emitted.get("src/ledger-context.ts");
+	if (entry && runtime) {
+		const exports = checker.getExportsOfModule(checker.getSymbolAtLocation(entry));
+		const all = new Set(exports.map((symbol) => symbol.name));
+		const values = exportNames(runtime);
+		const expectedValues = [...EXPECTED_CONST_EXPORTS, "createLedgerContext", "default"];
+		const expected = new Set([...expectedValues, ...EXPECTED_TYPE_EXPORTS]);
+		for (const name of expected) if (!all.has(name)) errors.push("src/ledger-context.ts missing public export: " + name);
+		for (const name of all) if (!expected.has(name)) errors.push("src/ledger-context.ts unexpected public export: " + name);
+		for (const name of expectedValues) if (!values.has(name)) errors.push("src/ledger-context.ts missing runtime export: " + name);
+		for (const name of ["createLedgerContext", "default"]) {
+			const symbol = exports.find((item) => item.name === name);
+			if (symbol && !checker.getTypeOfSymbolAtLocation(symbol, entry).getCallSignatures().length) errors.push("src/ledger-context.ts public export must be callable: " + name);
+		}
+		for (const name of EXPECTED_TYPE_EXPORTS) if (values.has(name)) errors.push("src/ledger-context.ts type export has runtime value: " + name);
+		for (const node of entry.statements) if (ts.isExportDeclaration(node) && (!node.exportClause || !ts.isNamedExports(node.exportClause))) fail(entry, node, "public barrel must name its exports explicitly");
+		for (const [module, names] of [["src/constants.ts", EXPECTED_CONST_EXPORTS], ["src/types.ts", EXPECTED_TYPE_EXPORTS]]) {
+			const source = program.getSourceFile(join(root, module));
+			if (!source) continue;
+			const originals = checker.getExportsOfModule(checker.getSymbolAtLocation(source));
+			for (const name of names) {
+				const actual = exports.find((symbol) => symbol.name === name);
+				const original = originals.find((symbol) => symbol.name === name);
+				if (!actual || !original || targetSymbol(actual) !== targetSymbol(original)) errors.push("src/ledger-context.ts must re-export " + name + " from " + module);
+			}
+		}
 	}
-}
-for (const name of EXPECTED_CONST_EXPORTS) {
-	if (!exportedValues.has(name)) errors.push(`src/ledger-context.ts missing re-exported constant: ${name}`);
-}
-for (const name of EXPECTED_TYPE_EXPORTS) {
-	if (!exportedTypes.has(name)) errors.push(`src/ledger-context.ts missing re-exported type: ${name}`);
-}
-if (!/export\s+function\s+createLedgerContext\b/.test(entrySource)) {
-	errors.push("src/ledger-context.ts missing export function createLedgerContext");
-}
-if (!/export\s+default\s+function\s+ledgerContext\b/.test(entrySource)) {
-	errors.push("src/ledger-context.ts missing export default function ledgerContext");
+	return { errors, modules: files.length, edges: [...graph.values()].reduce((sum, deps) => sum + deps.size, 0) };
 }
 
-const totalEdges = [...graph.values()].reduce((sum, list) => sum + list.length, 0);
-if (errors.length > 0) {
-	console.error("DAG verification FAILED:");
-	for (const err of errors) console.error(`  - ${err}`);
-	process.exit(1);
+if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+	const root = process.argv[2] ? resolve(process.argv[2]) : resolve(dirname(fileURLToPath(import.meta.url)), "..");
+	const result = verify(root);
+	if (result.errors.length) {
+		console.error("DAG verification FAILED:\n" + result.errors.map((error) => "  - " + error).join("\n"));
+		process.exitCode = 1;
+	} else console.log("DAG verification PASSED: " + result.modules + " modules (L0..L8), " + result.edges + " strict edges, 0 cycles, max LOC <= " + MAX_LOC + ", 26 const + 9 type + 2 fn exports verified.");
 }
-
-console.log(`DAG verification PASSED: ${files.length} modules (L0..L8), ${totalEdges} strict edges, 0 cycles, max LOC <= ${MAX_LOC}, ${EXPECTED_CONST_EXPORTS.length} const + ${EXPECTED_TYPE_EXPORTS.length} type + 2 fn exports verified.`);

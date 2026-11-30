@@ -20,14 +20,16 @@ jobs:
         with:
           node-version: "24"
 
-      - name: Verify strict DAG and exports
-        run: node scripts/verify-dag.mjs
-
       - name: Install dependencies (Pi ${{ matrix.pi-version }})
         run: |
           npm install --ignore-scripts --no-save --no-package-lock --no-audit --no-fund \
             "@earendil-works/pi-coding-agent@${{ matrix.pi-version }}" \
             "@earendil-works/pi-ai@${{ matrix.pi-version }}"
+
+      - name: Verify strict DAG and exports
+        run: |
+          node scripts/verify-dag.mjs
+          node scripts/verify-dag.test.mjs
 
       - name: Typecheck
         run: npm run check
@@ -49,7 +51,7 @@ jobs:
           assert.equal(discovered.extensions[0].tools.size, 6, "must register 6 tools");
           assert.equal(discovered.extensions[0].handlers.size, 10, "must register 10 event handlers");
 
-          // Dual factory instance state isolation check on same sessionId
+          // Repeated installation of one factory keeps session state separate
           const handlersA = new Map();
           const handlersB = new Map();
           const mkPi = (h) => ({
@@ -59,8 +61,9 @@ jobs:
             getAllTools: () => [],
             getThinkingLevel: () => "off",
           });
-          mod.createLedgerContext()(mkPi(handlersA));
-          mod.createLedgerContext()(mkPi(handlersB));
+          const factory = mod.createLedgerContext();
+          factory(mkPi(handlersA));
+          factory(mkPi(handlersB));
 
           const corruptCtx = {
             sessionManager: {
