@@ -1,0 +1,86 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        pi-version: ["1.6.1", "1.7.0"]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - name: Verify strict DAG and exports
+        run: node scripts/verify-dag.mjs
+
+      - name: Install dependencies (Pi ${{ matrix.pi-version }})
+        run: |
+          npm install --ignore-scripts --no-package-lock --no-audit --no-fund \
+            "@earendil-works/pi-coding-agent@${{ matrix.pi-version }}" \
+            "@earendil-works/pi-ai@${{ matrix.pi-version }}"
+
+      - name: Typecheck
+        run: npm run check
+
+      - name: Test suite
+        run: npm test
+
+      - name: Pi ${{ matrix.pi-version }} loadExtensions smoke test
+        if: matrix.pi-version == '1.7.0'
+        run: |
+          node --experimental-strip-types - << 'EOF'
+          import assert from "node:assert/strict";
+          import { discoverAndLoadExtensions } from "@earendil-works/pi-coding-agent";
+          import { loadExtensions } from "./node_modules/@earendil-works/pi-coding-agent/dist/core/extensions/loader.js";
+          import * as mod from "./src/ledger-context.ts";
+
+          const loaded = await loadExtensions(["./src/ledger-context.ts"], process.cwd());
+          assert.equal(loaded.errors.length, 0, JSON.stringify(loaded.errors));
+          assert.equal(loaded.extensions.length, 1, "must load exactly one extension entrypoint");
+          assert.equal(loaded.extensions[0].tools.size, 6, "must register 6 tools");
+          assert.equal(loaded.extensions[0].handlers.size, 10, "must register 10 event handlers");
+
+          const discovered = await discoverAndLoadExtensions(["./src/ledger-context.ts"], process.cwd());
+          assert.equal(discovered.errors.length, 0, JSON.stringify(discovered.errors));
+          assert.equal(discovered.extensions.length, 1, "must discover exactly one extension entrypoint");
+
+          // Dual factory instance state isolation check on same sessionId
+          const handlersA = new Map();
+          const handlersB = new Map();
+          const mkPi = (h) => ({
+            on(ev, fn) { h.set(ev, fn); },
+            registerTool() {},
+            getActiveTools: () => [],
+            getAllTools: () => [],
+            getThinkingLevel: () => "off",
+          });
+          mod.createLedgerContext()(mkPi(handlersA));
+          mod.createLedgerContext()(mkPi(handlersB));
+
+          const corruptCtx = {
+            sessionManager: {
+              getSessionId: () => "shared-session-id",
+              getBranch: () => [{ id: "e1", type: "custom", customType: mod.CHECKPOINT_ENTRY_TYPE, data: { schemaVersion: 5 } }],
+            },
+            hasUI: false,
+            abort() {},
+          };
+          await handlersA.get("session_start")({}, corruptCtx);
+          await assert.rejects(() => handlersA.get("input")({}, corruptCtx), /Ledger Context stopped/);
+          await assert.doesNotReject(() => handlersB.get("input")({}, {
+            sessionManager: { getSessionId: () => "shared-session-id", getBranch: () => [] },
+            hasUI: false,
+            abort() {},
+          }));
+          console.log("Pi 1.7.0 loadExtensions smoke test PASSED");
+          EOF
