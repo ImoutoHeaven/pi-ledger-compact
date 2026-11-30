@@ -121,6 +121,9 @@ for (const file of files) {
 			continue;
 		}
 		const target = normalize(relative(root, resolve(dirname(abs), spec))).replaceAll("\\", "/");
+		if (target === "src/types.ts" && !/^\s*(?:import|export)\s+type\b/.test(match[0])) {
+			errors.push(`${file}: type-only module "${spec}" must use explicit "import type" / "export type"`);
+		}
 		if (!(target in LAYERS)) {
 			errors.push(`${file}: relative import "${spec}" resolves to unmapped target "${target}"`);
 			continue;
@@ -156,13 +159,26 @@ for (const file of files) {
 
 // 4. Verify public barrel exports of src/ledger-context.ts
 const entrySource = stripComments(readFileSync(join(root, "src/ledger-context.ts"), "utf8"));
+const exportedValues = new Set();
+const exportedTypes = new Set();
+for (const m of entrySource.matchAll(/export\s+(type\s+)?\{([\s\S]*?)\}/g)) {
+	const isTypeBlock = Boolean(m[1]);
+	for (const rawItem of m[2].split(",")) {
+		const item = rawItem.trim();
+		if (!item) continue;
+		const isTypeItem = isTypeBlock || /^type\s+/.test(item);
+		const cleanedItem = item.replace(/^type\s+/, "");
+		const parts = cleanedItem.split(/\s+as\s+/);
+		const exportedName = (parts[1] ?? parts[0]).trim();
+		if (isTypeItem) exportedTypes.add(exportedName);
+		else exportedValues.add(exportedName);
+	}
+}
 for (const name of EXPECTED_CONST_EXPORTS) {
-	const re = new RegExp(`\\b${name}\\b`);
-	if (!re.test(entrySource)) errors.push(`src/ledger-context.ts missing re-exported constant: ${name}`);
+	if (!exportedValues.has(name)) errors.push(`src/ledger-context.ts missing re-exported constant: ${name}`);
 }
 for (const name of EXPECTED_TYPE_EXPORTS) {
-	const re = new RegExp(`\\b${name}\\b`);
-	if (!re.test(entrySource)) errors.push(`src/ledger-context.ts missing re-exported type: ${name}`);
+	if (!exportedTypes.has(name)) errors.push(`src/ledger-context.ts missing re-exported type: ${name}`);
 }
 if (!/export\s+function\s+createLedgerContext\b/.test(entrySource)) {
 	errors.push("src/ledger-context.ts missing export function createLedgerContext");
@@ -171,7 +187,6 @@ if (!/export\s+default\s+function\s+ledgerContext\b/.test(entrySource)) {
 	errors.push("src/ledger-context.ts missing export default function ledgerContext");
 }
 
-// Also verify runtime exports via dynamic import (when node_modules/pi is not required, skip runtime if deps absent)
 const totalEdges = [...graph.values()].reduce((sum, list) => sum + list.length, 0);
 if (errors.length > 0) {
 	console.error("DAG verification FAILED:");

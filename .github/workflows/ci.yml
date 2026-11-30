@@ -25,7 +25,7 @@ jobs:
 
       - name: Install dependencies (Pi ${{ matrix.pi-version }})
         run: |
-          npm install --ignore-scripts --no-package-lock --no-audit --no-fund \
+          npm install --ignore-scripts --no-save --no-package-lock --no-audit --no-fund \
             "@earendil-works/pi-coding-agent@${{ matrix.pi-version }}" \
             "@earendil-works/pi-ai@${{ matrix.pi-version }}"
 
@@ -41,18 +41,13 @@ jobs:
           node --experimental-strip-types - << 'EOF'
           import assert from "node:assert/strict";
           import { discoverAndLoadExtensions } from "@earendil-works/pi-coding-agent";
-          import { loadExtensions } from "./node_modules/@earendil-works/pi-coding-agent/dist/core/extensions/loader.js";
           import * as mod from "./src/ledger-context.ts";
-
-          const loaded = await loadExtensions(["./src/ledger-context.ts"], process.cwd());
-          assert.equal(loaded.errors.length, 0, JSON.stringify(loaded.errors));
-          assert.equal(loaded.extensions.length, 1, "must load exactly one extension entrypoint");
-          assert.equal(loaded.extensions[0].tools.size, 6, "must register 6 tools");
-          assert.equal(loaded.extensions[0].handlers.size, 10, "must register 10 event handlers");
 
           const discovered = await discoverAndLoadExtensions(["./src/ledger-context.ts"], process.cwd());
           assert.equal(discovered.errors.length, 0, JSON.stringify(discovered.errors));
           assert.equal(discovered.extensions.length, 1, "must discover exactly one extension entrypoint");
+          assert.equal(discovered.extensions[0].tools.size, 6, "must register 6 tools");
+          assert.equal(discovered.extensions[0].handlers.size, 10, "must register 10 event handlers");
 
           // Dual factory instance state isolation check on same sessionId
           const handlersA = new Map();
