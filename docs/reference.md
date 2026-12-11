@@ -78,9 +78,11 @@ Both tools inspect the current branch snapshot and share:
   - `windowIds`: `1–32` window IDs from `history_list_windows`.
   - `afterEntryId`, `beforeEntryId`: exclusive branch entry bounds.
   - `hasImage`: boolean filter on original image blocks.
-  - `includeMaintenance`: include `checkpoint`, history-tool, and
-    `get_context_remaining` traffic (default `false`; `checkpoint` and
-    `compaction_delta` kinds remain selectable directly).
+  - `includeMaintenance`: include `checkpoint`, history-tool,
+    `get_context_remaining` traffic, and extension-private `type: "custom"`
+    entries (default `false`; `checkpoint` and `compaction_delta` kinds remain
+    selectable directly, while extension-private `custom` entries are exposed
+    as `"metadata"` when `includeMaintenance` is `true`).
 - **`projection`**: `"all"` (default, text previews and image references),
   `"text"`, `"images"`, or `"references"`.
 - **Paging and budget**: `limit` (`1–100`, default `20`), `maxChars` (preview
@@ -102,7 +104,11 @@ with `filter`, `order`, `limit`, `cursor`, and `truncate`. Each window entry
 reports native `entryCount`, filtered `matchedEntryCount`, `kindCounts`,
 `failedToolResults`, `imageCount`, latest user message preview, checkpoint
 counts/excerpts, and `deltaStatus` (`generated`, `reused`, `empty`, `stale`, or
-`unavailable`).
+`unavailable`). `entryCount` counts all branch entries in the window, whereas
+`matchedEntryCount` and `kindCounts` reflect the active `filter` (so with
+default `includeMaintenance: false`, extension-private `type: "custom"` entries
+are excluded from `matchedEntryCount` and `kindCounts.metadata`, matching
+maintenance traffic).
 
 ### `history_read`
 
@@ -111,14 +117,18 @@ Read the associated `context_edit` entry to inspect a replacement or omission:
 
 - **`view: "entry"`** (default): Reads `entryId` (or one block via
   `contentIndex`) with UTF-16 `offset` (default `0`) and `length` (default
-  `65536`). Continue with `nextRead` or `nextOffset`.
+  `65536`). Continue with `nextRead` or `nextOffset`. Direct reads resolve any
+  current-branch entry, including extension-private `type: "custom"` entries.
 - **`view: "image"`**: Requires `entryId` and `contentIndex`; returns the
   validated image block and provenance for `pi://entry/<id>/content/<index>`.
 - **`view: "exchange"`**: Reads a tool call and its matching results (oldest
   first; `contentIndex` selects one call in a multi-call message). Paged with
   `limit`, `cursor`, and `order`.
 - **`view: "neighbors"`**: Reads entries around `entryId` (`before` and `after`,
-  `0–20`, default `2`, oldest first).
+  `0–20`, default `2`, oldest first). Backward and forward neighbor walks skip
+  extension-private `type: "custom"` entries without starving `before`/`after`
+  counts, while always retaining the requested `entryId` anchor (including when
+  `entryId` itself is an extension-private `custom` entry).
 - **`view: "many"`**: Reads `1–100` `items` (`entry` or `image` views) in order
   on a shared snapshot (`snapshotThrough`), continuing via `nextRead`.
 
@@ -147,7 +157,10 @@ When Pi fires `session_before_compact` (automatic threshold, overflow, or manual
    eligible branch evidence within `LEDGER_CONTEXT_DELTA_TOKENS` (default `2048`),
    the context budget left after the bootstrap and kept `firstKeptEntryId` tail,
    and `65536` UTF-8 bytes. These limits validate saved text; Pi's stream
-   options govern model generation.
+   options govern model generation. Extension-private `type: "custom"` entries
+   (any `custom` entry other than `ledger-context/checkpoint`) are classified as
+   `structural-metadata` in `inputCoverage.excludedRanges` rather than
+   `inactive-context`, so they never create `Missing from this evidence` gaps.
 3. If input exceeds model request capacity, retries packing by leaving Pi's
    verbatim `firstKeptEntryId` tail for the next delta when safe, then truncating
    tool results to `2000` characters with `pi://entry/<id>` references.

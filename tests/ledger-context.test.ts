@@ -6950,9 +6950,13 @@ test("usage notices report each new step of the model window once per window, an
 		execute: async () => ({ content: [{ type: "text" as const, text: "work done" }], details: {} }) });
 	const fixture = await createFixture(false, [work], 1, { contextWindow: 20_000, compactionEnabled: false, extraToolNames: ["usage_work", "get_context_remaining"] });
 	const previous = process.env.LEDGER_CONTEXT_USAGE_NOTICE_PERCENT;
+	const previousNudge = process.env.LEDGER_CONTEXT_RECOVERY_NUDGE;
+	delete process.env.LEDGER_CONTEXT_RECOVERY_NUDGE;
 	t.after(() => {
 		if (previous === undefined) delete process.env.LEDGER_CONTEXT_USAGE_NOTICE_PERCENT;
 		else process.env.LEDGER_CONTEXT_USAGE_NOTICE_PERCENT = previous;
+		if (previousNudge === undefined) delete process.env.LEDGER_CONTEXT_RECOVERY_NUDGE;
+		else process.env.LEDGER_CONTEXT_RECOVERY_NUDGE = previousNudge;
 		fixture.session.dispose();
 		rmSync(fixture.root, { recursive: true, force: true });
 	});
@@ -7542,6 +7546,235 @@ test("history, sourceQuotes, and compaction deltas preserve visible bashExecutio
 	assert.ok(typeof hiddenHit.match.offset === "number");
 	const roundTripHidden = await inspectHistory(fixture, "history_read", { entryId: hiddenHit.entryId, offset: hiddenHit.match.offset, length: "SECRET_TOKEN_SHOULD_NOT_LEAK".length });
 	assert.equal((roundTripHidden.details as { text: string }).text, "SECRET_TOKEN_SHOULD_NOT_LEAK");
+});
+
+test("foreign custom entries classify as structural-metadata in deltas, require includeMaintenance in search/listing, and do not starve neighbors", async (t) => {
+	const fixture = await createFixture(true, [], 64, { compactionEnabled: false, extraToolNames: ["history_list_items", "history_list_windows"] });
+	t.after(() => { fixture.session.dispose(); rmSync(fixture.root, { recursive: true, force: true }); });
+	const { session, sessionManager: manager, faux, ledgerFaux } = fixture;
+	const inRanges = (entries: SessionEntry[], ranges: Array<{ fromEntryId: string; toEntryId: string; reason?: string }>, id: string, reason?: string) => {
+		const idx = entries.findIndex((entry) => entry.id === id);
+		assert.ok(idx >= 0, `missing entry ${id}`);
+		return ranges.some((range) => {
+			if (reason !== undefined && range.reason !== reason) return false;
+			const from = entries.findIndex((entry) => entry.id === range.fromEntryId);
+			const to = entries.findIndex((entry) => entry.id === range.toEntryId);
+			return from >= 0 && to >= from && from <= idx && idx <= to;
+		});
+	};
+
+	// Phase A: prior failed-delta compaction drops preCompForeign1..2 before a second delta compaction,
+	// exercising recoveryHistory()'s !effective.has(entry.id) branch directly on dropped foreign custom entries.
+	const preCompNotice = manager.appendCustomMessageEntry(REMINDER_MESSAGE_TYPE, "checkpoint budget reminder ".repeat(40), false);
+	const preCompForeign1 = manager.appendCustomEntry("extension/private-state", { marker: "pre-comp-foreign-one" });
+	const preCompForeign2 = manager.appendCustomEntry("extension/private-state", { marker: "pre-comp-foreign-two" });
+	const preCompNotice2 = manager.appendCustomMessageEntry(REMINDER_MESSAGE_TYPE, "second budget reminder ".repeat(40), false);
+	const keptMsg1 = manager.appendMessage({ role: "user", content: "Kept baseline request " + "context ".repeat(120), timestamp: Date.now() });
+	ledgerFaux.setResponses([fauxAssistantMessage([], { stopReason: "error", errorMessage: "HTTP 401 unauthorized" })]);
+	await session.compact();
+	const firstBranch = manager.getBranch();
+	const firstComp = latestCompaction(firstBranch);
+	assert.ok(firstBranch.findIndex((entry) => entry.id === firstComp.firstKeptEntryId) > firstBranch.findIndex((entry) => entry.id === preCompForeign2));
+	assert.ok(firstBranch.findIndex((entry) => entry.id === keptMsg1) >= firstBranch.findIndex((entry) => entry.id === firstComp.firstKeptEntryId));
+	assert.equal((firstComp.details as LedgerCompactionDetails).delta.status, "unavailable");
+
+	const keptMsg2 = manager.appendMessage({ role: "user", content: "Post-compaction kept request " + "details ".repeat(60), timestamp: Date.now() });
+	let secondDeltaPrompt = "";
+	ledgerFaux.setResponses([(context) => {
+		secondDeltaPrompt = JSON.stringify(context.messages);
+		return fauxAssistantMessage("Kept requests summarized.");
+	}]);
+	await session.compact();
+	assert.match(secondDeltaPrompt, /Kept baseline request/);
+	assert.match(secondDeltaPrompt, /Post-compaction kept request/);
+	assert.doesNotMatch(secondDeltaPrompt, /## Missing from this evidence/);
+	assert.doesNotMatch(secondDeltaPrompt, /pre-comp-foreign/);
+	const secondBranch = manager.getBranch();
+	const secondCoverage = generatedDelta(latestCompaction(secondBranch)).inputCoverage;
+	assert.equal(secondCoverage.excludedRanges.some((range) => range.reason === "inactive-context"), false);
+	assert.ok(inRanges(secondBranch, secondCoverage.excludedRanges, preCompNotice, "maintenance"));
+	assert.ok(inRanges(secondBranch, secondCoverage.excludedRanges, preCompNotice2, "maintenance"));
+	assert.ok(secondCoverage.excludedRanges.some((range) =>
+		range.reason === "structural-metadata" && range.fromEntryId === preCompForeign1 && range.toEntryId === preCompForeign2 && range.entryCount === 2));
+	assert.ok(inRanges(secondBranch, secondCoverage.fullRanges, keptMsg1));
+	assert.ok(inRanges(secondBranch, secondCoverage.fullRanges, keptMsg2));
+
+	// Phase B: search, listing, windows, neighbors, many, direct reads, model-driven tool calls, sourceQuotes, and reload.
+	const baselineWinResult = await inspectHistory(fixture, "history_list_windows", {});
+	const baselineWindows = (baselineWinResult.details as { windows: Array<{ windowId: string; entryCount: number; matchedEntryCount: number; kindCounts: Record<string, number> }> }).windows;
+	const baselineWin = baselineWindows[0];
+	const baselineMetadataCount = baselineWin.kindCounts.metadata ?? 0;
+
+	const msg1 = manager.appendMessage({ role: "user", content: "Initial task requirement " + "context ".repeat(60), timestamp: Date.now() });
+	const foreign1 = manager.appendCustomEntry("extension/private-state", { marker: "foreign-custom-payload-one", step: 1 });
+	const foreign2 = manager.appendCustomEntry("extension/private-state", { marker: "foreign-custom-payload-two", step: 2 });
+	const anchorMsg = manager.appendMessage({ role: "user", content: "Anchor user request " + "details ".repeat(60), timestamp: Date.now() });
+	const foreign3 = manager.appendCustomEntry("extension/private-state", { marker: "foreign-custom-payload-three", step: 3 });
+	const foreign4 = manager.appendCustomEntry("extension/private-state", { marker: "foreign-custom-payload-four", step: 4 });
+	const msg2 = manager.appendMessage({ role: "user", content: "Follow-up user correction " + "notes ".repeat(60), timestamp: Date.now() });
+
+	// Default history_search and history_list_items exclude foreign custom entries.
+	const defaultSearch = await inspectHistory(fixture, "history_search", { query: "foreign-custom-payload" });
+	assert.equal((defaultSearch.details as { totalMatches: number }).totalMatches, 0);
+	assert.deepEqual((defaultSearch.details as { items: unknown[] }).items, []);
+
+	const defaultQueriesSearch = await inspectHistory(fixture, "history_search", { queries: ["foreign-custom-payload-one", "Anchor user request"] });
+	assert.equal((defaultQueriesSearch.details as { totalMatches: number }).totalMatches, 1);
+	assert.deepEqual((defaultQueriesSearch.details as { items: Array<{ entryId: string; matchedQueryIndexes: number[] }> }).items.map((item) => [item.entryId, item.matchedQueryIndexes]), [[anchorMsg, [1]]]);
+
+	const defaultMetadataSearch = await inspectHistory(fixture, "history_search", { query: "foreign-custom-payload", filter: { kinds: ["metadata"] } });
+	assert.equal((defaultMetadataSearch.details as { totalMatches: number }).totalMatches, 0);
+
+	const defaultMetadataList = await inspectHistory(fixture, "history_list_items", { filter: { kinds: ["metadata"] } });
+	assert.equal((defaultMetadataList.details as { items: Array<{ entryId: string }> }).items.some((item) => [foreign1, foreign2, foreign3, foreign4].includes(item.entryId)), false);
+
+	// includeMaintenance: true exposes foreign custom entries as metadata (unless excluded via excludeKinds).
+	const maintSearch = await inspectHistory(fixture, "history_search", { query: "foreign-custom-payload-one", filter: { includeMaintenance: true } });
+	const maintSearchDetails = maintSearch.details as { totalMatches: number; items: Array<{ entryId: string; kinds: string[] }> };
+	assert.equal(maintSearchDetails.totalMatches, 1);
+	assert.equal(maintSearchDetails.items[0].entryId, foreign1);
+	assert.deepEqual(maintSearchDetails.items[0].kinds, ["metadata"]);
+
+	const maintQueriesSearch = await inspectHistory(fixture, "history_search", { queries: ["foreign-custom-payload-one", "Anchor user request"], filter: { includeMaintenance: true }, order: "oldest" });
+	assert.equal((maintQueriesSearch.details as { totalMatches: number }).totalMatches, 2);
+	assert.deepEqual((maintQueriesSearch.details as { items: Array<{ entryId: string }> }).items.map((item) => item.entryId), [foreign1, anchorMsg]);
+
+	const maintExcludedKind = await inspectHistory(fixture, "history_search", { query: "foreign-custom-payload", filter: { includeMaintenance: true, excludeKinds: ["metadata"] } });
+	assert.equal((maintExcludedKind.details as { totalMatches: number }).totalMatches, 0);
+
+	const maintExcludedList = await inspectHistory(fixture, "history_list_items", { filter: { includeMaintenance: true, excludeKinds: ["metadata"] } });
+	assert.equal((maintExcludedList.details as { items: Array<{ entryId: string }> }).items.some((item) => [foreign1, foreign2, foreign3, foreign4].includes(item.entryId)), false);
+
+	const maintMetadataList = await inspectHistory(fixture, "history_list_items", { filter: { includeMaintenance: true, kinds: ["metadata"] }, order: "oldest" });
+	const maintMetadataIds = (maintMetadataList.details as { items: Array<{ entryId: string }> }).items.map((item) => item.entryId);
+	for (const id of [foreign1, foreign2, foreign3, foreign4]) assert.ok(maintMetadataIds.includes(id));
+
+	const maintWrongKind = await inspectHistory(fixture, "history_search", { query: "foreign-custom-payload", filter: { includeMaintenance: true, kinds: ["user_input"] } });
+	assert.equal((maintWrongKind.details as { totalMatches: number }).totalMatches, 0);
+
+	// history_list_windows: entryCount includes foreign custom entries; matchedEntryCount/kindCounts follow includeMaintenance.
+	const defaultWindows = await inspectHistory(fixture, "history_list_windows", { filter: { windowIds: [baselineWin.windowId] } });
+	const defaultWin = (defaultWindows.details as { windows: Array<{ entryCount: number; matchedEntryCount: number; kindCounts: Record<string, number> }> }).windows[0];
+	assert.equal(defaultWin.entryCount, baselineWin.entryCount + 7);
+	assert.equal(defaultWin.matchedEntryCount, baselineWin.matchedEntryCount + 3);
+	assert.equal(defaultWin.kindCounts.metadata ?? 0, baselineMetadataCount);
+
+	const maintWindows = await inspectHistory(fixture, "history_list_windows", { filter: { includeMaintenance: true, windowIds: [baselineWin.windowId] } });
+	const maintWin = (maintWindows.details as { windows: Array<{ entryCount: number; matchedEntryCount: number; kindCounts: Record<string, number> }> }).windows[0];
+	assert.equal(maintWin.entryCount, baselineWin.entryCount + 7);
+	assert.equal(maintWin.matchedEntryCount, baselineWin.matchedEntryCount + 7);
+	assert.equal(maintWin.kindCounts.metadata, baselineMetadataCount + 4);
+
+	// history_read view=neighbors skips foreign custom entries without starving before/after counts.
+	const neighbors = await inspectHistory(fixture, "history_read", { entryId: anchorMsg, view: "neighbors", before: 1, after: 1 });
+	const neighborsDetails = neighbors.details as { totalMatches: number; relation: { view: string; anchorEntryId: string; entryCount: number }; items: Array<{ entryId: string }> };
+	assert.deepEqual(neighborsDetails.items.map((item) => item.entryId), [msg1, anchorMsg, msg2]);
+	assert.equal(neighborsDetails.relation.entryCount, 3);
+	assert.equal(neighborsDetails.totalMatches, 3);
+
+	const neighborsNewestPage1 = await inspectHistory(fixture, "history_read", { entryId: anchorMsg, view: "neighbors", before: 1, after: 1, order: "newest", limit: 2 });
+	const page1Details = neighborsNewestPage1.details as { totalMatches: number; nextCursor: string | null; relation: { entryCount: number }; items: Array<{ entryId: string }> };
+	assert.deepEqual(page1Details.items.map((item) => item.entryId), [msg2, anchorMsg]);
+	assert.equal(page1Details.relation.entryCount, 3);
+	assert.equal(page1Details.totalMatches, 3);
+	assert.ok(page1Details.nextCursor);
+	const neighborsNewestPage2 = await inspectHistory(fixture, "history_read", { entryId: anchorMsg, view: "neighbors", before: 1, after: 1, order: "newest", limit: 2, cursor: page1Details.nextCursor });
+	const page2Details = neighborsNewestPage2.details as { nextCursor: string | null; items: Array<{ entryId: string }> };
+	assert.deepEqual(page2Details.items.map((item) => item.entryId), [msg1]);
+	assert.equal(page2Details.nextCursor, null);
+
+	const neighborsAfterOnly = await inspectHistory(fixture, "history_read", { entryId: anchorMsg, view: "neighbors", before: 0, after: 1 });
+	assert.deepEqual((neighborsAfterOnly.details as { items: Array<{ entryId: string }> }).items.map((item) => item.entryId), [anchorMsg, msg2]);
+	assert.equal((neighborsAfterOnly.details as { relation: { entryCount: number } }).relation.entryCount, 2);
+	const neighborsBeforeOnly = await inspectHistory(fixture, "history_read", { entryId: anchorMsg, view: "neighbors", before: 1, after: 0 });
+	assert.deepEqual((neighborsBeforeOnly.details as { items: Array<{ entryId: string }> }).items.map((item) => item.entryId), [msg1, anchorMsg]);
+	assert.equal((neighborsBeforeOnly.details as { relation: { entryCount: number } }).relation.entryCount, 2);
+
+	// Explicit foreign custom anchor is retained while walks skip adjacent foreign custom entries.
+	const foreignAnchorNeighbors = await inspectHistory(fixture, "history_read", { entryId: foreign1, view: "neighbors", before: 1, after: 1 });
+	const foreignAnchorDetails = foreignAnchorNeighbors.details as { totalMatches: number; relation: { entryCount: number }; items: Array<{ entryId: string }> };
+	assert.deepEqual(foreignAnchorDetails.items.map((item) => item.entryId), [msg1, foreign1, anchorMsg]);
+	assert.equal(foreignAnchorDetails.relation.entryCount, 3);
+	assert.equal(foreignAnchorDetails.totalMatches, 3);
+
+	const foreignSoloNeighbors = await inspectHistory(fixture, "history_read", { entryId: foreign1, view: "neighbors", before: 0, after: 0 });
+	assert.deepEqual((foreignSoloNeighbors.details as { items: Array<{ entryId: string }> }).items.map((item) => item.entryId), [foreign1]);
+	assert.equal((foreignSoloNeighbors.details as { relation: { entryCount: number } }).relation.entryCount, 1);
+	assert.equal((foreignSoloNeighbors.details as { totalMatches: number }).totalMatches, 1);
+
+	// Direct history_read({ entryId }) and view=many still read foreign custom entries.
+	const directRead = await inspectHistory(fixture, "history_read", { entryId: foreign2 });
+	assert.match((directRead.details as { text: string }).text, /custom:extension\/private-state/);
+	assert.match((directRead.details as { text: string }).text, /foreign-custom-payload-two/);
+
+	const manyRead = await inspectHistory(fixture, "history_read", { view: "many", items: [{ entryId: msg1 }, { entryId: foreign1 }, { entryId: msg2 }] });
+	assert.deepEqual((manyRead.details as { items: Array<{ entryId: string; status: string }> }).items.map((item) => [item.entryId, item.status]), [
+		[msg1, "ok"],
+		[foreign1, "ok"],
+		[msg2, "ok"],
+	]);
+
+	// Model-driven fauxToolCall invocation for history_search and history_read(view="neighbors").
+	faux.setResponses([
+		fauxAssistantMessage([
+			fauxToolCall("history_search", { query: "foreign-custom-payload" }, { id: "model-foreign-search" }),
+			fauxToolCall("history_read", { entryId: anchorMsg, view: "neighbors", before: 1, after: 1 }, { id: "model-foreign-neighbors" }),
+		]),
+		fauxAssistantMessage("model history inspection complete"),
+	]);
+	await session.prompt("Inspect foreign history via model tools.");
+	const modelSearchResult = messageEntries(manager.getBranch()).find((entry) => entry.message.role === "toolResult" && entry.message.toolCallId === "model-foreign-search");
+	const modelNeighborsResult = messageEntries(manager.getBranch()).find((entry) => entry.message.role === "toolResult" && entry.message.toolCallId === "model-foreign-neighbors");
+	assert.equal((modelSearchResult?.message as { details: { totalMatches: number } }).details.totalMatches, 0);
+	assert.deepEqual((modelNeighborsResult?.message as { details: { items: Array<{ entryId: string }> } }).details.items.map((item) => item.entryId), [msg1, anchorMsg, msg2]);
+
+	// Delta compaction classifies foreign custom entries as structural-metadata without inactive-context gaps,
+	// keeps own ledger-context/checkpoint as maintenance, and sourceQuotes ignore foreign custom entries.
+	faux.setResponses([
+		fauxAssistantMessage([
+			fauxToolCall("checkpoint", { ledger: "Intermediate checkpoint in same batch." }, { id: "cp-intermediate" }),
+			fauxToolCall("checkpoint", { ledger: "Baseline before foreign custom entries.", sourceQuotes: ["foreign-custom-payload-one"] }, { id: "cp-baseline" }),
+		]),
+		fauxAssistantMessage("checkpoint recorded"),
+	]);
+	await session.prompt("Save checkpoint.");
+	const allCheckpoints = checkpointEntries(manager.getBranch());
+	const intermediateCp = allCheckpoints.at(-2)!;
+	const savedCp = allCheckpoints.at(-1)!;
+	assert.equal((savedCp.data as { sourceReferences: Array<{ matchCount: number }> }).sourceReferences[0].matchCount, 0);
+
+	const postCpMsg1 = manager.appendMessage({ role: "user", content: "Post-checkpoint change " + "work ".repeat(60), timestamp: Date.now() });
+	const postCpForeign1 = manager.appendCustomEntry("extension/private-state", { marker: "post-cp-foreign-one" });
+	const postCpForeign2 = manager.appendCustomEntry("extension/private-state", { marker: "post-cp-foreign-two" });
+	const postCpMsg2 = manager.appendMessage({ role: "user", content: "Second post-checkpoint change " + "more ".repeat(60), timestamp: Date.now() });
+
+	let deltaPrompt = "";
+	ledgerFaux.setResponses([(context) => {
+		deltaPrompt = JSON.stringify(context.messages);
+		return fauxAssistantMessage("Post-checkpoint work summarized.");
+	}]);
+	await session.compact();
+	assert.match(deltaPrompt, /Post-checkpoint change/);
+	assert.match(deltaPrompt, /Second post-checkpoint change/);
+	assert.doesNotMatch(deltaPrompt, /## Missing from this evidence/);
+	assert.doesNotMatch(deltaPrompt, /post-cp-foreign/);
+
+	const thirdBranch = manager.getBranch();
+	const deltaCoverage = generatedDelta(latestCompaction(thirdBranch)).inputCoverage;
+	assert.equal(deltaCoverage.excludedRanges.some((range) => range.reason === "inactive-context"), false);
+	assert.ok(inRanges(thirdBranch, deltaCoverage.excludedRanges, intermediateCp.id, "maintenance"));
+	assert.ok(deltaCoverage.projections.some((part) => part.entryId === savedCp.id && part.kind === "checkpoint-ledger"));
+	assert.ok(deltaCoverage.excludedRanges.some((range) => range.reason === "structural-metadata" && range.fromEntryId === postCpForeign1 && range.toEntryId === postCpForeign2 && range.entryCount === 2));
+	assert.ok(inRanges(thirdBranch, deltaCoverage.fullRanges, postCpMsg1));
+	assert.ok(inRanges(thirdBranch, deltaCoverage.fullRanges, postCpMsg2));
+
+	// Persistent session reload with a foreign custom entry at the branch tip hydrates cleanly.
+	const tipForeign = manager.appendCustomEntry("extension/private-state", { marker: "branch-tip-foreign" });
+	await session.reload();
+	assert.equal(manager.getLeafId(), tipForeign);
+	assert.deepEqual(extensionErrors, []);
+	const tipRead = await inspectHistory(fixture, "history_read", { entryId: tipForeign });
+	assert.match((tipRead.details as { text: string }).text, /branch-tip-foreign/);
 });
 
 test("extension handlers have no unexpected errors", () => {

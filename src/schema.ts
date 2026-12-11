@@ -65,12 +65,12 @@ export function preparedParameters<T>(params: T, error: (message: string) => Err
 		if (!value || typeof value !== "object") return undefined;
 		for (const [key, item] of Object.entries(value)) {
 			const found = nullPath(item, path ? `${path}.${key}` : key);
-			if (found) return found;
+			if (found !== undefined) return found;
 		}
 		return undefined;
 	};
 	const path = nullPath(params, "");
-	if (path !== undefined) throw error(`${path} has a value of the wrong type`);
+	if (path !== undefined) throw error(`${path || "parameters"} has a value of the wrong type`);
 	return params as WithoutNulls<T>;
 }
 
@@ -100,7 +100,7 @@ export const historyFilterSchema = Type.Object({
 	afterEntryId: optional(Type.String({ minLength: 1, description: "Only entries after this entry." })),
 	beforeEntryId: optional(Type.String({ minLength: 1, description: "Only entries before this entry." })),
 	hasImage: optional(Type.Boolean({ description: "Filter by presence of images." })),
-	includeMaintenance: optional(Type.Boolean({ description: "Include maintenance traffic (default false)." })),
+	includeMaintenance: optional(Type.Boolean({ description: "Include maintenance traffic and extension-private custom entries (default false)." })),
 }, { additionalProperties: false, description: "AND across fields, OR within; excludeKinds overrides kinds." });
 export const historyProjectionSchema = StringEnum(["references", "text", "images", "all"] as const, { description: "Output: all (text + image refs, default), text, images, references (metadata only)." });
 

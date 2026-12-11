@@ -37,8 +37,12 @@ export function editedHistoryEntry(entry: SessionEntry, edit: ContextEditEntry |
 	return { ...entry, message: { ...entry.message, content: normalized } } as SessionEntry;
 }
 
+export function isForeignCustomEntry(entry: SessionEntry): boolean {
+	return entry.type === "custom" && entry.customType !== CHECKPOINT_ENTRY_TYPE;
+}
+
 export function deltaHistoryMaterial(entry: SessionEntry, contentEntryId = entry.id): { text?: string; filtered?: boolean; excluded?: HistoryExclusion } {
-	if (entry.type === "compaction" || entry.type === "model_change" || entry.type === "thinking_level_change" || entry.type === "label" || entry.type === "session_info" || entry.type === "context_edit" || entry.type === "usage" || (entry.type === "message" && entry.message.role === "system")) return { excluded: "structural-metadata" };
+	if (entry.type === "compaction" || entry.type === "model_change" || entry.type === "thinking_level_change" || entry.type === "label" || entry.type === "session_info" || entry.type === "context_edit" || entry.type === "usage" || (entry.type === "message" && entry.message.role === "system") || isForeignCustomEntry(entry)) return { excluded: "structural-metadata" };
 	if ((entry.type === "custom" && entry.customType === CHECKPOINT_ENTRY_TYPE) || (entry.type === "custom_message" && isLedgerNotice(entry.customType))) return { excluded: "maintenance" };
 	if (entry.type === "message") {
 		const message = entry.message;
@@ -66,6 +70,8 @@ export function recoveryHistory(entries: SessionEntry[]) {
 			if (message) effective.set(sourceEntry.id, { ...sourceEntry, message });
 		} else if (sourceEntry.type === "custom_message") {
 			if (message?.role === "custom") effective.set(sourceEntry.id, { ...sourceEntry, content: message.content });
+		} else if (sourceEntry.type === "branch_summary") {
+			if (message) effective.set(sourceEntry.id, sourceEntry);
 		} else if (sourceEntry.type !== "compaction" || message) {
 			effective.set(sourceEntry.id, sourceEntry);
 		}

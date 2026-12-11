@@ -45,6 +45,7 @@ import {
 	contentText,
 	entryMessage,
 	historyExecutionStatus,
+	isForeignCustomEntry,
 	messageHeader,
 	messageToolCallIds,
 	messageToolResultId,
@@ -96,6 +97,7 @@ export function historyParts(entry: SessionEntry, filter: HistoryFilter): Histor
 		const delta = entry.details.delta.record;
 		return accepts("compaction_delta") ? [{ kind: "compaction_delta", exactOffset: false, text: () => delta.ledger }] : [];
 	}
+	if (isForeignCustomEntry(entry) && filter.includeMaintenance !== true) return [];
 	if (!accepts("metadata")) return [];
 	return [{ kind: "metadata", text: (projection) => {
 		if (projection === "text" && (entry.type === "context_edit" || entry.type === "custom_message")) return projectedHistoryEntry(entry, projection);
@@ -363,8 +365,19 @@ export function historyRelatedEntries(entries: SessionEntry[], params: HistoryRe
 	const callIds = new Set<string>();
 	let callEntryId: string | undefined;
 	if (params.view === "neighbors") {
-		for (const entry of entries.slice(Math.max(0, anchor - (params.before ?? 2)), anchor + (params.after ?? 2) + 1)) entryIds.add(entry.id);
-		return { entryIds, callIds, callEntryId, summary: { view: "neighbors", anchorEntryId: params.entryId, entryCount: entryIds.size } };
+		const beforeLimit = params.before ?? 2;
+		const afterLimit = params.after ?? 2;
+		const beforeEntries: SessionEntry[] = [];
+		for (let index = anchor - 1; index >= 0 && beforeEntries.length < beforeLimit; index--) {
+			if (!isForeignCustomEntry(entries[index])) beforeEntries.push(entries[index]);
+		}
+		const afterEntries: SessionEntry[] = [];
+		for (let index = anchor + 1; index < entries.length && afterEntries.length < afterLimit; index++) {
+			if (!isForeignCustomEntry(entries[index])) afterEntries.push(entries[index]);
+		}
+		const collected = [...beforeEntries.reverse(), entries[anchor], ...afterEntries];
+		for (const entry of collected) entryIds.add(entry.id);
+		return { entryIds, callIds, callEntryId, summary: { view: "neighbors", anchorEntryId: params.entryId, entryCount: collected.length } };
 	}
 	let callIndex = anchor;
 	const resultId = messageToolResultId(entries[anchor]);
@@ -401,12 +414,11 @@ export function historyRelatedEntries(entries: SessionEntry[], params: HistoryRe
 
 export function projectedHistoryEntry(entry: SessionEntry, projection: HistoryProjection, contentIndex?: number): string {
 	const content = originalContentArray(entry);
-	if (contentIndex !== undefined && (!content || contentIndex >= content.length)) throw historyValidationError("contentIndex is outside the original content array");
-	if (projection === "references" || projection === "images") return "";
 	if (contentIndex !== undefined) {
 		if (!content || contentIndex >= content.length) throw historyValidationError("contentIndex is outside the original content array");
-		return historyBlockText(content[contentIndex], entry.id, contentIndex, projection);
+		return projection === "references" || projection === "images" ? "" : historyBlockText(content[contentIndex], entry.id, contentIndex, projection);
 	}
+	if (projection === "references" || projection === "images") return "";
 	if (projection === "all" || !content) return renderEntry(entry);
 	const textContent = content.filter((block: any) => block?.type !== "image");
 	if (entry.type === "message") return renderEntry({ ...entry, message: { ...entry.message, content: textContent } } as SessionEntry);
@@ -478,7 +490,7 @@ export function checkpointHistoryDetails(entries: SessionEntry[]): Map<string, C
 }
 
 export function deltaHistoryDetails(entries: SessionEntry[]): Map<string, Record<string, unknown>> {
-	const checkpointId = [...entries].reverse().find((entry) => entry.type === "custom" && entry.customType === CHECKPOINT_ENTRY_TYPE)?.id ?? null;
+	const checkpointId = [...entries].reverse().find((entry) => entry.type === "custom" && entry.customType === CHECKPOINT_ENTRY_TYPE && parseAgentCheckpoint(entry.data) !== undefined)?.id ?? null;
 	const latest = latestLedgerCompaction(entries);
 	const active = latest && isLedgerCompactionDetails(latest.details) && latest.details.checkpointEntryId === checkpointId ? deltaForCompaction(latest, entries)?.entryId : undefined;
 	const records = new Map<string, Record<string, unknown>>();

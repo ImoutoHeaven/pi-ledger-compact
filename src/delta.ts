@@ -192,6 +192,7 @@ export async function generateCompactionDelta(
 			signal.addEventListener("abort", onAbort, { once: true });
 			removeAbortListener = () => signal.removeEventListener("abort", onAbort);
 		});
+		aborted.catch(() => {});
 		for (attempt = 1; attempt <= 3; attempt++) {
 			if (attempt > 1) await delay(500 * 2 ** (attempt - 2), undefined, { signal });
 			signal.throwIfAborted();

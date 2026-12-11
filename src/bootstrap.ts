@@ -56,7 +56,7 @@ export function sourceMaterial(entry: SessionEntry, edit?: ContextEditEntry): { 
 		return text.trim() ? { entry: effective, text } : undefined;
 	}
 	if (message.role === "toolResult" && isMaintenanceToolName(message.toolName)) return undefined;
-	if (message.role === "assistant") {
+	if (message.role === "assistant" && Array.isArray(message.content)) {
 		const calls = message.content.filter((block) => block.type === "toolCall");
 		const maintenanceOnly = calls.length > 0 && calls.every((block) => isMaintenanceToolName(block.name));
 		message = { ...message, content: message.content.filter((block) =>

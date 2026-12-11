@@ -23,7 +23,8 @@ export function utf8Bytes(value: string): number {
 
 export function safeJson(value: unknown): string {
 	try {
-		return JSON.stringify(value);
+		const serialized = JSON.stringify(value);
+		return serialized === undefined ? String(value) : serialized;
 	} catch {
 		return String(value);
 	}
