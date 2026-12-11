@@ -249,12 +249,12 @@ test("source quotes match model-visible extension messages with context edits ap
 	const fixture = await createFixture(false, [], 1, { compactionEnabled: false });
 	t.after(() => { fixture.session.dispose(); rmSync(fixture.root, { recursive: true, force: true }); });
 	const manager = fixture.sessionManager;
-	const hidden = manager.appendCustomMessageEntry("subagent-result", "hidden subagent finding", false);
-	const edited = manager.appendCustomMessageEntry("team-message", "original team phrase", true);
-	const edit = manager.appendContextEdit(edited, { content: "replaced team phrase" });
+	const hidden = manager.appendCustomMessageEntry("fixture-result", "hidden fixture finding", false);
+	const edited = manager.appendCustomMessageEntry("fixture-message", "original fixture phrase", true);
+	const edit = manager.appendContextEdit(edited, { content: "replaced fixture phrase" });
 	manager.appendCustomEntry("test/state", "extension state phrase");
 	fixture.faux.setResponses([fauxAssistantMessage(fauxToolCall("checkpoint", { ledger: "Team evidence saved.",
-		sourceQuotes: ["hidden subagent finding", "replaced team phrase", "original team phrase", "extension state phrase"] })), fauxAssistantMessage("saved")]);
+		sourceQuotes: ["hidden fixture finding", "replaced fixture phrase", "original fixture phrase", "extension state phrase"] })), fauxAssistantMessage("saved")]);
 	await fixture.session.prompt("Save the team evidence.");
 	const data = checkpointEntries(manager.getBranch()).at(-1)!.data as any;
 	assert.deepEqual(data.sourceReferences.map((reference: any) => reference.matches),
@@ -2155,7 +2155,7 @@ test("new work counts extension messages and context-visible shell executions", 
 	try {
 		faux.setResponses([fauxAssistantMessage(fauxToolCall("checkpoint", { ledger: "volume checkpoint" })), fauxAssistantMessage("volume checkpoint completed")]);
 		await session.prompt("save the volume checkpoint");
-		sessionManager.appendCustomMessageEntry("subagent-result", "s".repeat(8_000), false);
+		sessionManager.appendCustomMessageEntry("fixture-result", "s".repeat(8_000), false);
 		const bash = { role: "bashExecution" as const, command: "cat log", exitCode: 0, cancelled: false, truncated: false, timestamp: Date.now() };
 		sessionManager.appendMessage({ ...bash, output: "b".repeat(8_000) });
 		sessionManager.appendMessage({ ...bash, output: "x".repeat(40_000), excludeFromContext: true });
@@ -2176,9 +2176,9 @@ test("new work measures context-edited entries as the model sees them", { timeou
 	try {
 		faux.setResponses([fauxAssistantMessage(fauxToolCall("checkpoint", { ledger: "volume checkpoint" })), fauxAssistantMessage("volume checkpoint completed")]);
 		await session.prompt("save the volume checkpoint");
-		const omitted = sessionManager.appendCustomMessageEntry("team-message", "o".repeat(20_000), false);
+		const omitted = sessionManager.appendCustomMessageEntry("fixture-message", "o".repeat(20_000), false);
 		sessionManager.appendContextEdit(omitted, null);
-		const replaced = sessionManager.appendCustomMessageEntry("team-message", "r".repeat(20_000), false);
+		const replaced = sessionManager.appendCustomMessageEntry("fixture-message", "r".repeat(20_000), false);
 		sessionManager.appendContextEdit(replaced, { content: "short replacement summary" });
 		await toolBatchPrompt(session, faux, "stay below the volume boundary");
 		assert.equal(reminderEntries(sessionManager.getBranch()).length, 0);
