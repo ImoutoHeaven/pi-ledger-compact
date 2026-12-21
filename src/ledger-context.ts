@@ -127,6 +127,33 @@ export type {
 	LedgerCompactionDetails,
 } from "./types.ts";
 
+function canonicalValue(value: unknown): unknown {
+	if (Array.isArray(value)) return value.map(canonicalValue);
+	if (value && typeof value === "object") {
+		const entries = Object.entries(value as Record<string, unknown>)
+			.sort(([a], [b]) => a.localeCompare(b))
+			.map(([key, entry]) => [key, canonicalValue(entry)] as const)
+			.filter(([, entry]) => entry !== undefined);
+		return entries.length > 0 ? Object.fromEntries(entries) : undefined;
+	}
+	return value;
+}
+
+function modelSnapshotKey(model: ExtensionContext["model"]): string {
+	if (!model) return "none";
+	return JSON.stringify({
+		provider: model.provider,
+		id: model.id,
+		api: model.api,
+		contextWindow: model.contextWindow,
+		maxTokens: model.maxTokens,
+		reasoning: model.reasoning,
+		input: [...new Set(model.input)].sort(),
+		thinkingLevelMap: canonicalValue(model.thinkingLevelMap),
+		inputLimits: canonicalValue(model.inputLimits),
+	});
+}
+
 function installLedgerContext(pi: ExtensionAPI, options: LedgerContextOptions): void {
 	const settingsReader = options.settingsReader;
 	const states = new Map<string, SessionState>();
@@ -450,7 +477,8 @@ function installLedgerContext(pi: ExtensionAPI, options: LedgerContextOptions): 
 			const kept = buildSessionProjection(branch).entries.filter((entry) => entry.sourceEntry.type !== "compaction" && (positions.get(entry.sourceEntry.id) ?? -1) >= keptIndex);
 			const keptTokens = estimateMessageTokens(kept.flatMap((entry) => entry.messages));
 			const generationLeaf = ctx.sessionManager.getLeafId();
-			const generationModel = ctx.model;
+			const generationModelKey = modelSnapshotKey(ctx.model);
+			const generationLimitsKey = modelSnapshotKey(limits.model);
 			const thinkingLevel = limits.thinkingLevel ?? ctx.thinkingLevel ?? pi.getThinkingLevel();
 			const generationFailures: DeltaGenerationFailure[] = [];
 			const generationUsages: Usage[] = [];
@@ -464,12 +492,16 @@ function installLedgerContext(pi: ExtensionAPI, options: LedgerContextOptions): 
 						// As in Pi's virtual routing, credentials resolved for the selected provider stay with that provider.
 						...(limits.model?.provider === ctx.model?.provider ? requestOptions : withoutAuth),
 						reasoning: thinkingLevel === "off" ? undefined : thinkingLevel,
-						// Standalone summaries have their own routing ID, as in Pi's native compaction.
+						// Standalone summaries avoid cache writes and persistent provider sessions, as in Pi's native compaction.
+						cacheRetention: "none",
 						sessionId: routingId,
 					};
 				}, generationFailures, generationUsages);
 			event.signal.throwIfAborted();
-			if (ctx.sessionManager.getLeafId() !== generationLeaf || ctx.model !== generationModel) {
+			const modelChanged =
+				modelSnapshotKey(ctx.model) !== generationModelKey ||
+				modelSnapshotKey(limitsModel(ctx).model) !== generationLimitsKey;
+			if (ctx.sessionManager.getLeafId() !== generationLeaf || modelChanged) {
 				throw new Error("session branch or model changed during ledger generation");
 			}
 			details = buildCompactionDetails(state, branch, firstKeptEntryId, details.windowId, delta, snapshotPosition);

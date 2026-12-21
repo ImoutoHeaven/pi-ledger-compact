@@ -26,7 +26,10 @@ export const MAX_HISTORY_PAGE_SIZE = 100;
 export const MAX_HISTORY_READ_LENGTH = 65_536;
 export const MAX_HISTORY_SEARCH_SNIPPET_LENGTH = 256;
 export const MAX_HISTORY_QUERY_DISPLAY_LENGTH = 128;
-export const LEDGER_CONTENTS = "goal and status; constraints and decisions still in force; done and verified, with evidence; next step or waiting state; where to find evidence (paths, pi://entry IDs); useful skills (or none)";
+const ledgerContents = (evidenceRefs: string) =>
+	`goal and status; constraints and decisions still in force; done and verified, with evidence; next step or waiting state; where to find evidence (paths, ${evidenceRefs}); useful skills (or none)`;
+export const LEDGER_CONTENTS = ledgerContents("pi://entry IDs");
+export const DELTA_LEDGER_CONTENTS = ledgerContents("entry references");
 export const CHECKPOINT_LEDGER_GUIDELINES = `Write the ledger as your complete current working state: ${LEDGER_CONTENTS}. Save it whole with ledger, carrying over everything still needed from prior checkpoint, compaction changes and recent work; or edits, which keep all other text. Omitted or null sourceQuotes keeps up to 8 saved references on ledger and edits; non-empty replaces (or keeps state when alone); [] with ledger or edits clears them. Keep plans apart from finished work, and redact secrets.`;
 /** Separates the checkpoint text from folded compaction changes in the text that checkpoint edits change. */
 export const FOLDED_CHANGES_HEADING = "## Folded compaction changes";

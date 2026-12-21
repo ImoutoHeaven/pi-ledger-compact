@@ -4563,8 +4563,13 @@ test("delta inherits the current main model and native request parameters", asyn
 		assert.ok(session.model);
 		assert.deepEqual(request.model, session.model);
 		assert.equal(request.options.reasoning, level);
-		for (const [key, value] of Object.entries(mainRequestOptions)) assert.deepEqual(request.options[key], value, key);
+		for (const [key, value] of Object.entries(mainRequestOptions)) {
+			if (key === "cacheRetention") continue;
+			assert.deepEqual(request.options[key], value, key);
+		}
+		assert.equal(request.options.cacheRetention, "none", "standalone summaries must not inherit persistent cache retention");
 		assert.notEqual(request.options.sessionId, sessionManager.getSessionId(), "standalone generation must not replace the main request's routing state");
+		assert.doesNotMatch(getCurrentSystemPrompt(normalizeContext(request.context).messages), /\bpi\b/i, "delta system prompt must stay product-neutral");
 		assert.equal(request.options.maxTokens, undefined, "the delta text budget must not replace the model generation budget");
 		let payload: any;
 		await streamSimpleResponses({ ...request.model, api: "openai-responses" }, normalizeContext(request.context), {
@@ -7775,6 +7780,98 @@ test("foreign custom entries classify as structural-metadata in deltas, require 
 	assert.deepEqual(extensionErrors, []);
 	const tipRead = await inspectHistory(fixture, "history_read", { entryId: tipForeign });
 	assert.match((tipRead.details as { text: string }).text, /branch-tip-foreign/);
+});
+
+test("delta compaction survives equivalent model re-registration but cancels on semantic model changes", async (t) => {
+	let onDeltaStart: (() => void) | undefined;
+	let registry: any;
+	const hook = (pi: ExtensionAPI) => pi.on("session_start", (_event, ctx) => {
+		registry = ctx.modelRegistry;
+		const stream = ctx.modelRegistry.streamSimple.bind(ctx.modelRegistry);
+		ctx.modelRegistry.streamSimple = (model, context, options) => {
+			if (getCurrentSystemPrompt(normalizeContext(context).messages).startsWith("Write the cumulative changes")) onDeltaStart?.();
+			return stream(model, context, options);
+		};
+	});
+	const fixture = await createFixture(true, [hook], 64, { compactionEnabled: false, contextWindow: 128_000, maxTokens: 16_384 });
+	t.after(() => { fixture.session.dispose(); rmSync(fixture.root, { recursive: true, force: true }); });
+	const { session, faux, ledgerFaux, sessionManager } = fixture;
+
+	faux.setResponses([fauxAssistantMessage("First turn."), fauxAssistantMessage("Second turn.")]);
+	await session.prompt("First request.");
+	await session.prompt(`Second request ${"x".repeat(800)}`);
+
+	// Re-registering the same model with a new reference, reordered modalities, and equivalent empty nested inputLimits must not cancel compaction.
+	const beforeRefresh = { ...session.model!, input: ["text", "image"] as ("text" | "image")[], thinkingLevelMap: { low: "low", high: "high" } };
+	session.agent.state.model = beforeRefresh;
+	onDeltaStart = () => {
+		session.agent.state.model = {
+			...beforeRefresh,
+			input: ["image", "text"],
+			thinkingLevelMap: { high: "high", low: "low" },
+			inputLimits: { images: {} },
+		};
+	};
+	ledgerFaux.setResponses([fauxAssistantMessage("Delta survives equivalent model refresh.")]);
+	await session.compact();
+	assert.notEqual(session.model, beforeRefresh, "model reference was replaced during delta generation");
+	assert.equal(generatedDelta(latestCompaction(sessionManager.getBranch())).ledger, "Delta survives equivalent model refresh.");
+
+	// An in-place contextWindow shrink must still cancel compaction (snapshot by value, not live reference).
+	faux.setResponses([fauxAssistantMessage("Third turn.")]);
+	await session.prompt(`Third request ${"y".repeat(800)}`);
+	onDeltaStart = () => {
+		session.agent.state.model.contextWindow -= 1_000;
+	};
+	ledgerFaux.setResponses([fauxAssistantMessage("Should be discarded after in-place contextWindow shrink.")]);
+	await assert.rejects(() => session.compact(), /Compaction cancelled/);
+
+	// A thinkingLevelMap or inputLimits change must still cancel compaction.
+	onDeltaStart = () => {
+		session.agent.state.model = { ...session.agent.state.model, thinkingLevelMap: { high: null } };
+	};
+	ledgerFaux.setResponses([fauxAssistantMessage("Should be discarded after thinkingLevelMap change.")]);
+	await assert.rejects(() => session.compact(), /Compaction cancelled/);
+
+	onDeltaStart = () => {
+		session.agent.state.model = { ...session.agent.state.model, inputLimits: { maxRequestBytes: 4_096 } };
+	};
+	ledgerFaux.setResponses([fauxAssistantMessage("Should be discarded after inputLimits change.")]);
+	await assert.rejects(() => session.compact(), /Compaction cancelled/);
+
+	// Virtual model initially falling back to itself (unregistered physical model) must cancel if that physical model registers mid-delta.
+	const missingPhysical = { ...faux.getModel(), provider: "late-provider", id: "late-small-model", contextWindow: 8_192, maxTokens: 512 };
+	const virtualModel = {
+		...faux.getModel(),
+		provider: "virtual-test",
+		id: "router",
+		api: "pi-virtual" as any,
+		contextWindow: 0,
+		maxTokens: 0,
+	};
+	session.agent.state.model = virtualModel;
+	sessionManager.appendMessage({
+		...fauxAssistantMessage("Earlier reply from late-registered physical model."),
+		provider: missingPhysical.provider,
+		model: missingPhysical.id,
+		api: missingPhysical.api,
+	});
+	sessionManager.appendMessage({ role: "user", content: `Virtual follow-up ${"z".repeat(800)}`, timestamp: Date.now() });
+	const origFind = registry.find.bind(registry);
+	let physicalRegistered = false;
+	registry.find = (provider: string, id: string) =>
+		physicalRegistered && provider === missingPhysical.provider && id === missingPhysical.id ? missingPhysical : origFind(provider, id);
+	const origStream = registry.streamSimple.bind(registry);
+	registry.streamSimple = (model: any, context: any, options: any) => {
+		if (model === virtualModel) {
+			physicalRegistered = true;
+			return origStream(faux.getModel(), context, options);
+		}
+		return origStream(model, context, options);
+	};
+	onDeltaStart = undefined;
+	ledgerFaux.setResponses([fauxAssistantMessage("Should be discarded after late physical registration.")]);
+	await assert.rejects(() => session.compact(), /Compaction cancelled/);
 });
 
 test("extension handlers have no unexpected errors", () => {
